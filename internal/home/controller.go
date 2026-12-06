@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/skrashevich/quasar-bridge/internal/llm"
+	"github.com/skrashevich/quasar-bridge/internal/reply"
 )
 
 type ToolCaller interface {
@@ -28,6 +29,7 @@ type Controller struct {
 	Planner             Planner
 	Domains             []string
 	LocalCommandService string
+	SilentActions       bool
 	exposureMu          sync.Mutex
 	guideMu             sync.Mutex
 	guidesLoaded        bool
@@ -337,6 +339,10 @@ func (c *Controller) HandleDialogue(ctx context.Context, text string, history []
 		default:
 			allConfirmed = false
 		}
+	}
+	if c.SilentActions {
+		reply.SuppressSpeech(ctx)
+		reply.SuppressListening(ctx)
 	}
 	if allConfirmed {
 		return "Готово: " + strings.Join(names, ", ") + ".", nil

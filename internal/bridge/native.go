@@ -786,6 +786,9 @@ func (n *Native) reply(p *nativeRequest, result Resolution) error {
 	text := result.Answer
 	voice := text
 	speech := cmp.Or(result.speech, text)
+	if !reply.SpeechAllowed(p.ctx) {
+		voice, speech = "", ""
+	}
 	if result.Route == "llm" {
 		voice = speechText(voice)
 		speech = speechText(speech)

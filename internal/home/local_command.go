@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/skrashevich/quasar-bridge/internal/reply"
 )
 
 func (c *Controller) tryLocalCommand(ctx context.Context, text string) (string, bool, error) {
@@ -29,8 +31,9 @@ func (c *Controller) tryLocalCommand(ctx context.Context, text string) (string, 
 	}
 	var result struct {
 		ServiceResponse struct {
-			Handled *bool   `json:"handled"`
-			Speech  *string `json:"speech"`
+			Handled  *bool   `json:"handled"`
+			Executed bool    `json:"executed"`
+			Speech   *string `json:"speech"`
 		} `json:"service_response"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil || result.ServiceResponse.Handled == nil {
@@ -41,6 +44,10 @@ func (c *Controller) tryLocalCommand(ctx context.Context, text string) (string, 
 	}
 	if result.ServiceResponse.Speech == nil {
 		return "", false, errors.New("local home command returned no speech field")
+	}
+	if c.SilentActions && result.ServiceResponse.Executed {
+		reply.SuppressSpeech(ctx)
+		reply.SuppressListening(ctx)
 	}
 	slog.Info("home_local_command", "elapsed_ms", time.Since(start).Milliseconds())
 	return strings.TrimSpace(*result.ServiceResponse.Speech), true, nil
