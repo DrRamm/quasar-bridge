@@ -132,25 +132,34 @@ func (n *Native) closeInterruptedAudio(ctx context.Context, p *nativeRequest) er
 }
 
 func listenForStop(ctx context.Context, program string) (bool, error) {
+	hit := false
+	err := readSpotter(ctx, program, nil, func(word string) bool {
+		hit = word == "stop"
+		return hit
+	})
+	return hit, err
+}
+
+func readSpotter(ctx context.Context, program string, args []string, onWord func(string) bool) error {
 	if !filepath.IsAbs(program) {
-		return false, errors.New("QUASAR_LOCAL_STOP_SPOTTER must be an absolute path")
+		return errors.New("QUASAR_LOCAL_STOP_SPOTTER must be an absolute path")
 	}
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(run, program)
+	cmd := exec.CommandContext(run, program, args...)
 	cmd.Env = []string{"LD_LIBRARY_PATH=/system/vendor/quasar/libs"}
 	input, err := cmd.StdinPipe()
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer input.Close()
 	output, err := cmd.StdoutPipe()
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer output.Close()
 	if err := cmd.Start(); err != nil {
-		return false, err
+		return err
 	}
 	feed := make(chan error, 1)
 	go func() {
@@ -158,14 +167,23 @@ func listenForStop(ctx context.Context, program string) (bool, error) {
 		_ = input.Close()
 	}()
 	line := bufio.NewScanner(output)
-	hit := line.Scan() && line.Text() == "stop"
+	matched := false
+	for line.Scan() {
+		if onWord(line.Text()) {
+			matched = true
+			break
+		}
+	}
 	cancel()
 	feedErr := <-feed
 	waitErr := cmd.Wait()
-	if hit {
-		return true, nil
+	if matched {
+		return nil
 	}
-	return false, errors.Join(line.Err(), feedErr, waitErr)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return errors.Join(line.Err(), feedErr, waitErr)
 }
 
 func copyQuasarMic(ctx context.Context, dst io.Writer) error {
@@ -235,13 +253,19 @@ func quasarOmniPCM(packet []byte) []byte {
 }
 
 func stopAliceSpeech(ctx context.Context) error {
+	method := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 14) // STOP_TTS
+	method = protowire.AppendVarint(protowire.AppendTag(method, 3, protowire.VarintType), 1)
+	return callQuasarCapability(ctx, "AliceCapability", 8, method)
+}
+
+func callQuasarCapability(ctx context.Context, name string, field protowire.Number, method []byte) error {
 	conn, err := (&net.Dialer{Timeout: 250 * time.Millisecond}).DialContext(ctx, "tcp", quasarAlice)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	_ = conn.SetWriteDeadline(time.Now().Add(150 * time.Millisecond))
-	capability := []byte("AliceCapability")
+	capability := []byte(name)
 	message := ipcBytes(nil, 7, capability)
 	if err := writeQuasarIPC(conn, ipcRemoting, ipcBytes(message, 20, ipcBytes(nil, 1, capability))); err != nil {
 		return err
@@ -249,9 +273,7 @@ func stopAliceSpeech(ctx context.Context) error {
 	var state [2048]byte
 	_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	_, _ = conn.Read(state[:])
-	method := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 14) // STOP_TTS
-	method = protowire.AppendVarint(protowire.AppendTag(method, 3, protowire.VarintType), 1)
-	if err := writeQuasarIPC(conn, ipcRemoting, ipcBytes(message, 8, method)); err != nil {
+	if err := writeQuasarIPC(conn, ipcRemoting, ipcBytes(message, field, method)); err != nil {
 		return err
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))

@@ -45,6 +45,7 @@ type Engine struct {
 	Assistant         Completer
 	Home              HomeHandler
 	Playback          PlaybackController
+	Volume            *StationVolume
 	Music             MusicStarter
 	Dialogue          *dialogue.Store
 	TTSMarkup         bool
@@ -109,6 +110,11 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 	}
 	result := Resolution{Route: route}
 	switch route {
+	case "station_volume":
+		return result, e.Volume.adjust(ctx, volumeStep(text), false)
+	case "station_next_track":
+		_, err := e.Volume.nextTrack(ctx)
+		return result, err
 	case "dialogue_stop":
 		return result, nil
 	case "diagnostics":
@@ -335,6 +341,12 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 	if e.Playback != nil && playback.Command(text) != "" && e.Playback.Active(ctx) {
 		return RouteDecision{Route: "playback", Source: "playback"}
 	}
+	if e.Volume != nil && volumeStep(text) != 0 {
+		return RouteDecision{Route: "station_volume", Source: "station_volume"}
+	}
+	if e.Volume != nil && nextTrackCommand(text) {
+		return RouteDecision{Route: "station_next_track", Source: "station_next_track"}
+	}
 	if e.LocalDialogueStop && isDialogueStop(text) {
 		player := sound.CurrentPlayback(ctx)
 		if !player.Present || player.StreamID != "" || !strings.EqualFold(player.PlayerState, "idle") {
@@ -378,6 +390,11 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 }
 
 func isDialogueStop(text string) bool {
+	text = normalizeDeviceCommand(text)
+	return text == "стоп" || text == "хватит"
+}
+
+func normalizeDeviceCommand(text string) string {
 	text = dialogue.Normalize(text)
 	for _, wake := range []string{"алиса", "яндекс"} {
 		if strings.HasPrefix(text, wake+" ") || strings.HasPrefix(text, wake+",") {
@@ -385,5 +402,5 @@ func isDialogueStop(text string) bool {
 			break
 		}
 	}
-	return text == "стоп" || text == "хватит"
+	return text
 }

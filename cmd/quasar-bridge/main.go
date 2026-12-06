@@ -354,6 +354,10 @@ func main() {
 	defer logs.Close()
 	proxy.Journal = logs
 	if cfg.Mode == "hybrid" {
+		if tool := os.Getenv("QUASAR_LOCAL_VOLUME_TOOL"); tool != "" {
+			engine.Volume = &bridge.StationVolume{Tool: tool}
+			go engine.Volume.RunQuickCommands(ctx, stopSpotter)
+		}
 		if hc != nil && cfg.HomeWarmArea != "" {
 			warmCtx, warmCancel := context.WithCancel(context.Background())
 			defer warmCancel()
@@ -377,6 +381,7 @@ func main() {
 			n.GateText = false
 			n.ShouldListen = cfg.ListenAfterReply
 			n.StopSpotter = stopSpotter
+			n.Volume = engine.Volume
 			if cfg.LocalProgress.Enabled {
 				n.ProgressAfter = time.Duration(cfg.LocalProgress.AfterMS) * time.Millisecond
 				n.ProgressInterval = time.Duration(cfg.LocalProgress.IntervalMS) * time.Millisecond
