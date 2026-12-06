@@ -10,8 +10,21 @@ type policyKey struct{}
 
 type policy struct {
 	suppressed atomic.Bool
+	silent     atomic.Bool
 	delivery   context.Context
 	delivered  context.CancelFunc
+}
+
+// SuppressSpeech keeps the result in dialogue context without sending it to TTS.
+func SuppressSpeech(ctx context.Context) {
+	if p, ok := ctx.Value(policyKey{}).(*policy); ok {
+		p.silent.Store(true)
+	}
+}
+
+func SpeechAllowed(ctx context.Context) bool {
+	p, ok := ctx.Value(policyKey{}).(*policy)
+	return !ok || !p.silent.Load()
 }
 
 // WithPolicy creates an independent policy for one request. Derived tool and

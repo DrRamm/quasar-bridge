@@ -267,6 +267,7 @@ func main() {
 		hc = &home.Controller{
 			Tools: &home.MCP{URL: endpoint}, Planner: lc,
 			LocalCommandService: os.Getenv("QUASAR_HOME_COMMAND_SERVICE"),
+			SilentActions:       os.Getenv("QUASAR_HOME_SILENT_ACTIONS") == "1",
 		}
 		engine.Home = hc
 	}
