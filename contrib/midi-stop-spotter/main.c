@@ -9,8 +9,11 @@
 #define LIBS "/system/vendor/quasar/libs/"
 #define COMMAND_MODEL "/system/vendor/quasar/spotter_models/command"
 #define STOP_MODEL "/data/opt/quasar-bridge/stop-spotter-model"
+#define VOLUME_MODEL "/data/opt/quasar-bridge/volume-spotter-model"
 
-int main(void) {
+int main(int argc, char **argv) {
+    bool volume_mode = argc == 2 && !strcmp(argv[1], "--volume");
+    if (argc != 1 && !volume_mode) return 2;
     (void)dlopen(LIBS "libiconv.so", RTLD_NOW | RTLD_GLOBAL);
     if (!dlopen(LIBS "libtflite.so", RTLD_NOW | RTLD_GLOBAL)) {
         fprintf(stderr, "Cannot load the firmware TFLite library: %s\n", dlerror());
@@ -34,8 +37,14 @@ int main(void) {
     }
 
     void *error = NULL;
-    const char *model = access(STOP_MODEL "/flags.txt", R_OK) == 0 ? STOP_MODEL : COMMAND_MODEL;
+    const char *model = COMMAND_MODEL;
+    if (volume_mode && access(VOLUME_MODEL "/flags.txt", R_OK) == 0) model = VOLUME_MODEL;
+    if (!volume_mode && access(STOP_MODEL "/flags.txt", R_OK) == 0) model = STOP_MODEL;
     void *config = read_config(model, &error);
+    if ((!config || error) && strcmp(model, COMMAND_MODEL) != 0) {
+        error = NULL;
+        config = read_config(COMMAND_MODEL, &error);
+    }
     if (!config || error) {
         fputs("Cannot load the firmware command model.\n", stderr);
         return 1;
@@ -76,7 +85,13 @@ int main(void) {
             if (event != 2 && event != 5) continue;
             const char *word = phrase(spotter, &error);
             if (error) return 1;
-            if (word && (!strcmp(word, "стоп") || !strcmp(word, "хватит"))) {
+            if (volume_mode && word) {
+                if (!strcmp(word, "громче")) puts("louder");
+                else if (!strcmp(word, "тише")) puts("quieter");
+                else if (!strcmp(word, "следующий")) puts("next");
+                else continue;
+                if (fflush(stdout) != 0) return 1;
+            } else if (word && (!strcmp(word, "стоп") || !strcmp(word, "хватит"))) {
                 puts("stop");
                 return 0;
             }
