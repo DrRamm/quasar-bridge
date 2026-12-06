@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"quasarbridge/internal/llm"
+	"quasarbridge/internal/reply"
 )
 
 type ToolCaller interface {
@@ -24,13 +25,15 @@ type Planner interface {
 	Complete(context.Context, []llm.Message, bool) (string, error)
 }
 type Controller struct {
-	Tools        ToolCaller
-	Planner      Planner
-	Domains      []string
-	exposureMu   sync.Mutex
-	guideMu      sync.Mutex
-	guidesLoaded bool
-	exposures    map[string]exposureEntry
+	Tools         ToolCaller
+	Planner       Planner
+	Domains       []string
+	LocalLights   bool
+	SilentActions bool
+	exposureMu    sync.Mutex
+	guideMu       sync.Mutex
+	guidesLoaded  bool
+	exposures     map[string]exposureEntry
 }
 type exposureEntry struct {
 	value   bool
@@ -119,6 +122,12 @@ func (c *Controller) Handle(ctx context.Context, text string) (string, error) {
 
 // HandleDialogue uses prior turns to resolve clarifications, fetching current HA state each time.
 func (c *Controller) HandleDialogue(ctx context.Context, text string, history []llm.Message) (string, error) {
+	if c.LocalLights {
+		speech, handled, err := c.tryLocalLights(ctx, text)
+		if handled || err != nil {
+			return speech, err
+		}
+	}
 	if err := c.guides(ctx); err != nil {
 		return "", err
 	}
@@ -330,6 +339,10 @@ func (c *Controller) HandleDialogue(ctx context.Context, text string, history []
 		default:
 			allConfirmed = false
 		}
+	}
+	if c.SilentActions {
+		reply.SuppressSpeech(ctx)
+		reply.SuppressListening(ctx)
 	}
 	if allConfirmed {
 		return "Готово: " + strings.Join(names, ", ") + ".", nil

@@ -57,6 +57,7 @@ type nativeRequest struct {
 	partial                         uint32
 	responseID                      string
 	final                           bool
+	recognized                      bool
 	aggregateSeen                   bool
 	aggregateFinalSeen              bool
 	header                          *header.TEventHeader
@@ -65,13 +66,18 @@ type nativeRequest struct {
 	gated                           bool
 	input                           []byte
 	id                              string
+	sequence                        uint64
 	request                         *request.TAliceRequestProto
 	text                            string
 	route                           string
 	ctx                             context.Context
 	cancel                          context.CancelFunc
 	started, canceled, local, cloud bool
+	stopSpotterCancel               context.CancelFunc
+	releaseQuickVolume              func()
 	continuation                    []byte
+	continuationID                  string
+	cloudException                  []byte
 	ttsID                           string
 	progressTTS                     string
 	markedTTS                       bool // <speaker> can produce chained Opus streams.
@@ -88,6 +94,7 @@ type nativeRequest struct {
 }
 type Native struct {
 	connectionScope  string
+	sequence         uint64
 	ctx              context.Context
 	cancel           context.CancelFunc
 	up, down         Sender
@@ -101,6 +108,8 @@ type Native struct {
 	OnRoute          func(id, route string)
 	GateText         bool
 	ShouldListen     bool
+	StopSpotter      string
+	Volume           *StationVolume
 	DecisionDelay    time.Duration
 	ProgressAfter    time.Duration
 	ProgressInterval time.Duration
@@ -116,6 +125,7 @@ func (n *Native) Close() {
 	for _, p := range n.requests {
 		p.canceled = true
 		p.cancel()
+		p.releaseVolume()
 		p.expires.Stop()
 	}
 	n.mu.Unlock()
@@ -143,7 +153,19 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		}
 		timestamps := stat.GetTimestamps()
 		reported := func(value string) bool { return value != "" && value != "0" }
-		slog.Info("native_playback_status", "request", requestTag(stat.GetRequestMessageId()), "error_class", kind, "playback_reported", reported(timestamps.GetOnSoundPlayerBeginTime()) || reported(timestamps.GetOnPlayerBegin()), "finished_reported", reported(timestamps.GetOnSoundPlayerEndTime()) || reported(timestamps.GetOnPlayerEnd()))
+		finished := reported(timestamps.GetOnSoundPlayerEndTime()) || reported(timestamps.GetOnPlayerEnd())
+		if finished || kind != "none" {
+			n.mu.Lock()
+			p := n.requestLocked(stat.GetRequestMessageId())
+			if p == nil {
+				p = n.tts[stat.GetRequestMessageId()]
+			}
+			if p != nil && p.stopSpotterCancel != nil {
+				p.stopSpotterCancel()
+			}
+			n.mu.Unlock()
+		}
+		slog.Info("native_playback_status", "request", requestTag(stat.GetRequestMessageId()), "error_class", kind, "playback_reported", reported(timestamps.GetOnSoundPlayerBeginTime()) || reported(timestamps.GetOnPlayerBegin()), "finished_reported", finished)
 	}
 	var req *request.TAliceRequestProto
 	switch f.Kind() {
@@ -207,6 +229,7 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 			defer n.mu.Unlock()
 			p.canceled = true
 			p.cancel()
+			p.releaseVolume()
 			delete(n.requests, p.id)
 			delete(n.tts, p.ttsID)
 			delete(n.tts, p.progressTTS)
@@ -221,6 +244,16 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 				}
 			}
 		})
+		n.sequence++
+		p.sequence = n.sequence
+		if n.Volume != nil && !p.isText {
+			p.releaseQuickVolume = n.Volume.pauseQuick()
+		}
+		for _, previous := range n.requests {
+			if previous.stopSpotterCancel != nil {
+				previous.stopSpotterCancel()
+			}
+		}
 		n.requests[id] = p
 		n.mu.Unlock()
 		if p.gated {
@@ -238,8 +271,8 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 	}
 	if c := e.GetContinueRequest(); c != nil {
 		n.mu.Lock()
-		p := n.requests[c.GetRequestMessageId()]
-		if p != nil && (p.canceled || p.local) {
+		p := n.requestLocked(c.GetRequestMessageId())
+		if p != nil && (p.canceled || p.local || (p.gated && p.cloud)) {
 			n.mu.Unlock()
 			return nil
 		}
@@ -249,6 +282,7 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 				return nil
 			}
 			p.continuation = append([]byte{}, data...)
+			p.continuationID = e.GetHeader().GetMessageId()
 			n.mu.Unlock()
 			n.maybeResolve(p)
 			return nil
@@ -257,11 +291,12 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 	}
 	if c := e.GetCancelRequest(); c != nil {
 		n.mu.Lock()
-		p := n.requests[c.GetRequestMessageId()]
+		p := n.requestLocked(c.GetRequestMessageId())
 		ttsID := ""
 		if p != nil {
 			p.canceled = true
 			p.cancel()
+			p.releaseVolume()
 			ttsID = p.ttsID
 		}
 		n.mu.Unlock()
@@ -271,23 +306,39 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 	}
 	return n.up(ctx, k, data)
 }
+
+func (n *Native) requestLocked(id string) *nativeRequest {
+	if id == "" {
+		return nil
+	}
+	if p := n.requests[id]; p != nil {
+		return p
+	}
+	var match *nativeRequest
+	for _, p := range n.requests {
+		if p.request.GetHeader().GetRequestId() == id {
+			if match != nil {
+				return nil
+			}
+			match = p
+		}
+	}
+	return match
+}
+
 func (n *Native) findLocked(h *header.TEventHeader) (*nativeRequest, bool) {
 	if h == nil {
 		return nil, false
 	}
-	for _, id := range []string{h.GetRefMessageId(), h.GetSubRequestRef().GetMessageId(), h.GetSubRequestRef().GetRequestId()} {
+	ids := []string{h.GetRefMessageId(), h.GetSubRequestRef().GetMessageId(), h.GetSubRequestRef().GetRequestId()}
+	for _, id := range ids {
 		if p := n.tts[id]; p != nil {
 			return p, true
 		}
-		if p := n.requests[id]; p != nil {
+	}
+	for _, id := range ids {
+		if p := n.requestLocked(id); p != nil {
 			return p, false
-		}
-		if id != "" {
-			for _, p := range n.requests {
-				if p.request.GetHeader().GetRequestId() == id {
-					return p, false
-				}
-			}
 		}
 	}
 	return nil, false
@@ -396,6 +447,16 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 		delete(n.blocked, uint32(e.GetHeader().GetStreamId()))
 	}
 	p, isTTS := n.findLocked(e.GetHeader())
+	if p == nil && e.GetEventException() != nil {
+		if ref := e.GetHeader().GetRefMessageId(); ref != "" {
+			for _, candidate := range n.requests {
+				if candidate.continuationID == ref {
+					p = candidate
+					break
+				}
+			}
+		}
+	}
 	if r := e.GetAliceResponse(); r != nil {
 		var ds []string
 		for _, d := range r.GetResponse().GetDirectives() {
@@ -413,6 +474,9 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 			n.mu.Unlock()
 			return nil
 		}
+		ref := e.GetHeader().GetSubRequestRef()
+		progress := p.progressTTS != "" && (e.GetHeader().GetRefMessageId() == p.progressTTS ||
+			ref.GetMessageId() == p.progressTTS || ref.GetRequestId() == p.progressTTS)
 		e.Header.RefMessageId = p.id
 		if ref := e.Header.SubRequestRef; ref != nil {
 			ref.MessageId = p.id
@@ -420,6 +484,9 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 		}
 		if e.GetTtsSpeak() != nil {
 			n.streams[uint32(e.Header.GetStreamId())] = p
+			if p.route == "llm" && !progress {
+				n.startStopSpotterLocked(p)
+			}
 			if p.streaming || p.markedTTS {
 				if e.GetTtsSpeak().GetFormat() != "audio/opus" {
 					p.cancel()
@@ -457,6 +524,14 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 		n.mu.Unlock()
 		return nil
 	}
+	// An error from the gated cloud request must not finish the speaker's turn
+	// after ASR if local execution can still provide the answer.
+	if e.GetEventException() != nil && p.gated && p.recognized && !p.cloud {
+		p.cloudException = append([]byte{}, data...)
+		n.mu.Unlock()
+		slog.Info("native_cloud_exception_held", "request", requestTag(p.id))
+		return nil
+	}
 	if r := e.GetAliceResponse(); r != nil && p.cloud && !p.ttsStarted && canReplaceResponse(r) {
 		text := ""
 		for _, card := range r.GetResponse().GetCards() {
@@ -468,6 +543,7 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 
 		if resolver, ok := n.resolver.(FallbackResolver); ok && n.isRefusal(text) {
 			p.local = true
+			p.route = "llm"
 			if n.OnRoute != nil {
 				n.OnRoute(p.id, "llm")
 			}
@@ -530,6 +606,10 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 				p.text = strings.Join(words, " ")
 			}
 		}
+		if asr.GetEndOfUtt() {
+			p.recognized = asr.GetResponseCode() == asrcommon.EAsrResponseCode_OK && strings.TrimSpace(p.text) != ""
+			p.releaseVolume()
+		}
 		emptyFinal = !p.started && asr.GetEndOfUtt() && asr.GetResponseCode() == asrcommon.EAsrResponseCode_OK && strings.TrimSpace(p.text) == ""
 
 	}
@@ -557,8 +637,14 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 	p.audioInput = nil
 	p.audioInputDone = true
 	text := p.text
+	night := n.Volume != nil && p.recognized && nightVolumeCommand(text)
 	n.mu.Unlock()
 	n.wg.Go(func() {
+		if night {
+			if err := n.Volume.setNight(p.ctx); err != nil {
+				slog.Warn("native_night_volume_failed", "error", err)
+			}
+		}
 		if os.Getenv("QUASAR_AUTO_WHISPER") == "1" && strings.TrimSpace(text) != "" && len(audioInput) > 0 {
 			inputBytes := len(audioInput)
 			pcm, err := decodeWhisperOpus(audioInput)
@@ -590,7 +676,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				n.mu.Unlock()
 				slog.Info("native_route_decision", "request", requestTag(p.id), "route", decision.Route, "source", decision.Source)
 				stop := func() {}
-				if decision.Route != "yandex" && n.ProgressAfter > 0 {
+				if decision.Route != "yandex" && decision.Route != "dialogue_stop" && decision.Route != "station_volume" && decision.Route != "station_next_track" && n.ProgressAfter > 0 {
 					stop = n.progress(p)
 				}
 				result, err = routed.ResolveDecision(p.ctx, text, decision)
@@ -616,6 +702,10 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				result.Answer = "Не удалось изменить сетевой доступ к веб-интерфейсу. Проверьте журнал Quasar Bridge."
 			} else if result.Route == "home" {
 				result.Answer = "Не удалось подтвердить выполнение команды в умном доме."
+			} else if result.Route == "station_volume" {
+				result.Answer = "Не удалось изменить громкость."
+			} else if result.Route == "station_next_track" {
+				result.Answer = "Не удалось переключить трек."
 			} else if result.Route == "airplay" {
 				result.Answer = "Не удалось изменить состояние AirPlay. Проверьте журнал Quasar Bridge."
 			} else if result.Route == "music" {
@@ -637,6 +727,13 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		p.route = result.Route
 		if result.Route == "yandex" {
 			p.cloud = true
+			if p.cloudException != nil {
+				exception := p.cloudException
+				p.cloudException = nil
+				n.mu.Unlock()
+				_ = n.down(p.ctx, websocket.MessageBinary, exception)
+				return
+			}
 			var err error
 			if p.gated {
 				control := p.continuation
@@ -657,12 +754,16 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			return
 		}
 		p.local = true
+		p.cloudException = nil
 		if !p.streaming {
 			p.ttsID = newID()
 			n.tts[p.ttsID] = p
 		}
 		n.mu.Unlock()
 		slog.Info("native_route", "request", requestTag(p.id), "route", result.Route)
+		if result.Route == "dialogue_stop" {
+			n.cancelEarlierLocalRequests(p)
+		}
 		if p.gated && !p.streaming {
 			if err := n.sendCancel(p.ctx, p.id); err != nil {
 				return
@@ -673,6 +774,38 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		}
 	})
 }
+
+func (p *nativeRequest) releaseVolume() {
+	if p.releaseQuickVolume != nil {
+		p.releaseQuickVolume()
+		p.releaseQuickVolume = nil
+	}
+}
+
+func (n *Native) cancelEarlierLocalRequests(stop *nativeRequest) {
+	n.mu.Lock()
+	var ids []string
+	for _, previous := range n.requests {
+		if previous.sequence >= stop.sequence || previous.canceled || (previous.cloud && !previous.local) ||
+			reply.DeliveryContext(previous.ctx).Err() != nil {
+			continue
+		}
+		previous.canceled = true
+		previous.cancel()
+		ids = append(ids, previous.id)
+		if previous.ttsID != "" {
+			ids = append(ids, previous.ttsID)
+		}
+		if previous.progressTTS != "" && previous.progressTTS != previous.ttsID {
+			ids = append(ids, previous.progressTTS)
+		}
+	}
+	n.mu.Unlock()
+	for _, id := range ids {
+		_ = n.sendCancel(stop.ctx, id)
+	}
+}
+
 func (n *Native) sendCancel(ctx context.Context, id string) error {
 	m := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{Header: &header.TEventHeader{MessageId: newID()}, Event: &client.TClientMessage_TEvent_CancelRequest{CancelRequest: &cancellation.TCancelRequest{RequestMessageId: id, Reason: &cancellation.TCancelRequest_LocalExecution{LocalExecution: &cancellation.TCancelRequest_TReasonLocalExecution{}}}}}}}
 	b, err := (wire.Frame{Client: m, Prefix: []byte("AAPI")}).Marshal()
@@ -685,6 +818,10 @@ func (n *Native) reply(p *nativeRequest, result Resolution) error {
 	text := result.Answer
 	voice := text
 	speech := cmp.Or(result.speech, text)
+	quiet := !reply.SpeechAllowed(p.ctx)
+	if quiet {
+		voice, speech = "", ""
+	}
 	if result.Route == "llm" {
 		voice = speechText(voice)
 		speech = speechText(speech)
@@ -697,9 +834,9 @@ func (n *Native) reply(p *nativeRequest, result Resolution) error {
 		requestID = p.id
 	}
 	answer := &response.TAliceResponseProto{Header: &response.TAliceResponseProto_THeader{RequestId: new(requestID), ResponseId: new(newID()), DialogId: new(p.request.GetHeader().GetDialogId()), SequenceNumber: new(p.request.GetHeader().GetSequenceNumber())}, VoiceResponse: &response.TAliceResponseProto_TVoiceResponse{OutputSpeech: &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new(voice)}, HasVoiceResponse: true}, Response: &response.TAliceResponseProto_TResponse{Cards: []*response.TAliceResponseProto_TResponse_TCard{{Type: "simple_text", Text: new(text), CardId: new(newID())}}}}
-	silentPlayback := n.hasSilentPlayback(p)
+	silentPlayback := n.hasSilentPlayback(p) || result.Route == "dialogue_stop" || (result.Route == "home" && !quiet && strings.TrimSpace(speech) == "")
 	answer.VoiceResponse.ShouldListen = n.ShouldListen && !silentPlayback && reply.ListeningAllowed(p.ctx)
-	if silentPlayback {
+	if silentPlayback || quiet {
 		answer.VoiceResponse.HasVoiceResponse = false
 		answer.VoiceResponse.OutputSpeech.Text = new("")
 	}
@@ -718,7 +855,8 @@ func (n *Native) reply(p *nativeRequest, result Resolution) error {
 		return err
 	}
 	n.captureDelivered(p, text, true, silentPlayback || len(answer.Response.Directives) > 0, true)
-	if silentPlayback {
+	if silentPlayback || quiet {
+		reply.Delivered(p.ctx)
 		return nil
 	}
 	return n.synthesize(p, speech)

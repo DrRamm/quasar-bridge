@@ -264,7 +264,11 @@ func main() {
 	var musicQueue *assistant.MusicQueue
 	var hc *home.Controller
 	if endpoint := os.Getenv("QUASAR_HOME_MCP_URL"); endpoint != "" {
-		hc = &home.Controller{Tools: &home.MCP{URL: endpoint}, Planner: lc}
+		hc = &home.Controller{
+			Tools: &home.MCP{URL: endpoint}, Planner: lc,
+			LocalLights:   os.Getenv("QUASAR_LOCAL_LIGHTS") == "1",
+			SilentActions: os.Getenv("QUASAR_HOME_SILENT_ACTIONS") == "1",
+		}
 		engine.Home = hc
 	}
 	if cfg.AssistantTools.Enabled {
@@ -352,6 +356,11 @@ func main() {
 	defer logs.Close()
 	proxy.Journal = logs
 	if cfg.Mode == "hybrid" {
+		stopSpotter := os.Getenv("QUASAR_LOCAL_STOP_SPOTTER")
+		if tool := os.Getenv("QUASAR_LOCAL_VOLUME_TOOL"); tool != "" {
+			engine.Volume = &bridge.StationVolume{Tool: tool}
+			go engine.Volume.RunQuickCommands(ctx, stopSpotter)
+		}
 		if hc != nil && cfg.HomeWarmArea != "" {
 			warmCtx, warmCancel := context.WithCancel(context.Background())
 			defer warmCancel()
@@ -374,6 +383,8 @@ func main() {
 			n := bridge.NewNative(ctx, up, down, engine)
 			n.GateText = false
 			n.ShouldListen = cfg.ListenAfterReply
+			n.StopSpotter = stopSpotter
+			n.Volume = engine.Volume
 			if cfg.LocalProgress.Enabled {
 				n.ProgressAfter = time.Duration(cfg.LocalProgress.AfterMS) * time.Millisecond
 				n.ProgressInterval = time.Duration(cfg.LocalProgress.IntervalMS) * time.Millisecond

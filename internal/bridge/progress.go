@@ -116,7 +116,7 @@ func (n *Native) deferredPart(p *nativeRequest, text, voice string, last bool) e
 	p.partial++
 	base := &deferred.TDeferedAliceResponseProto_TBaseResponse{}
 	if last {
-		silentPlayback := n.hasSilentPlayback(p)
+		silentPlayback := n.hasSilentPlayback(p) || (voice == "" && reply.SpeechAllowed(p.ctx))
 		base.ShouldListen = n.ShouldListen && !silentPlayback && reply.ListeningAllowed(p.ctx)
 		if silentPlayback {
 			voice = ""
@@ -149,11 +149,15 @@ func (n *Native) finishDeferred(p *nativeRequest, text, voice, speech string) er
 		return p.ctx.Err()
 	case <-p.progressAudioDone:
 	}
-	if n.hasSilentPlayback(p) {
+	if n.hasSilentPlayback(p) || speech == "" {
 		if err := n.finishSilentAudio(p); err != nil {
 			return err
 		}
-		return n.deferredPart(p, text, voice, true)
+		if err := n.deferredPart(p, text, voice, true); err != nil {
+			return err
+		}
+		reply.Delivered(p.ctx)
+		return nil
 	}
 	n.mu.Lock()
 	p.ttsID = newID()

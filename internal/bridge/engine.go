@@ -14,6 +14,7 @@ import (
 	"quasarbridge/internal/llm"
 	"quasarbridge/internal/playback"
 	"quasarbridge/internal/reply"
+	"quasarbridge/internal/sound"
 	"quasarbridge/internal/webaddress"
 )
 
@@ -43,6 +44,7 @@ type Engine struct {
 	Assistant     Completer
 	Home          HomeHandler
 	Playback      PlaybackController
+	Volume        *StationVolume
 	Music         MusicStarter
 	Dialogue      *dialogue.Store
 	TTSMarkup     bool
@@ -107,6 +109,22 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 	}
 	result := Resolution{Route: route}
 	switch route {
+	case "station_next_track":
+		if _, err := e.Volume.nextTrack(ctx); err != nil {
+			return result, err
+		}
+		reply.SuppressSpeech(ctx)
+		reply.SuppressListening(ctx)
+		return result, nil
+	case "station_volume":
+		if err := e.Volume.adjust(ctx, volumeStep(text), false); err != nil {
+			return result, err
+		}
+		reply.SuppressSpeech(ctx)
+		reply.SuppressListening(ctx)
+		return result, nil
+	case "dialogue_stop":
+		return result, nil
 	case "diagnostics":
 		enabled, ok := configvoice.DiagnosticsCommand(text)
 		if !ok || e.Diagnostics == nil {
@@ -331,6 +349,19 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 	if e.Playback != nil && playback.Command(text) != "" && e.Playback.Active(ctx) {
 		return RouteDecision{Route: "playback", Source: "playback"}
 	}
+	if e.Volume != nil && volumeStep(text) != 0 {
+		return RouteDecision{Route: "station_volume", Source: "station_volume"}
+	}
+	if e.Volume != nil && nextTrackCommand(text) {
+		return RouteDecision{Route: "station_next_track", Source: "station_next_track"}
+	}
+	if isDialogueStop(text) {
+		player := sound.CurrentPlayback(ctx)
+		if !player.Present || player.StreamID != "" || !strings.EqualFold(player.PlayerState, "idle") {
+			return RouteDecision{Route: "yandex", Rule: "speaker_playback", Source: "rule"}
+		}
+		return RouteDecision{Route: "dialogue_stop", Source: "dialogue_stop"}
+	}
 	wakewordTag, _ := ctx.Value(wakewordTagKey{}).(string)
 	if d, ok := p.match(text, wakewordTag); ok {
 		if d.Route == "llm" && e.Music != nil && e.Music.CanStartMusic(text) {
@@ -364,4 +395,20 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 		return failed
 	}
 	return RouteDecision{Route: choice.Route, Source: "classifier"}
+}
+
+func isDialogueStop(text string) bool {
+	text = normalizeDeviceCommand(text)
+	return text == "стоп" || text == "хватит"
+}
+
+func normalizeDeviceCommand(text string) string {
+	text = dialogue.Normalize(text)
+	for _, wake := range []string{"алиса", "яндекс"} {
+		if strings.HasPrefix(text, wake+" ") || strings.HasPrefix(text, wake+",") {
+			text = dialogue.Normalize(strings.TrimPrefix(text, wake))
+			break
+		}
+	}
+	return text
 }
